@@ -318,7 +318,7 @@ def format_windows_search_results(
         print("Файлы не найдены.")
         return
 
-    file_paths: List[str] = []
+    root_paths: List[str] = []
 
     for index, item in enumerate(results, start=1):
         if search_type == "large" and isinstance(item, dict):
@@ -328,7 +328,7 @@ def format_windows_search_results(
             file_type = item.get("type", "")
             print(f"{index}. {path}")
             print(f"   Размер: {formatted_size} | Тип: {file_type}")
-            file_paths.append(path)
+            root_paths.append(path)
         else:
             path = str(item)
             try:
@@ -338,12 +338,12 @@ def format_windows_search_results(
                 formatted_size = "Неизвестно"
 
             print(f"{index}. {path} ({formatted_size})")
-            file_paths.append(path)
+            root_paths.append(path)
 
     common_dir = (
-        os.path.dirname(file_paths)
-        if len(file_paths) == 1
-        else os.path.commonpath(file_paths)
+        os.path.dirname(root_paths)
+        if len(root_paths) == 1
+        else os.path.commonpath(root_paths)
     )
     if os.path.isfile(common_dir):
         common_dir = os.path.dirname(common_dir)
@@ -357,3 +357,91 @@ def format_windows_search_results(
         f"Только чтение: {attr_stats['readonly']}"
     )
     print(f"{'=' * 50}")
+
+def recursive_content_search(root_path: str,
+                             search_pattern: str,
+                             file_extensions: List[str] = None,
+                             content_cache: Dict[str, str] = None) -> List[Tuple[str, List[int]]]:
+    """
+    Recursively search for text in file contents, with caching.
+
+    Args:
+        root_path: Directory to walk (or a path to a single file).
+        search_pattern: Regex or plain text; an invalid regex is treated as a literal string.
+        file_extensions: Extensions to include, e.g. ['.txt', 'py']; None means all files.
+        content_cache: Dict {absolute_path: file_text}. Filled during the search and
+            reused on later calls so files are not re-read from disk.
+
+    Returns:
+        List of (path, [line_numbers]) for files with matches; line numbers start at 1.
+    """
+    max_cache_size = 10 * 1024 * 1024  # файлы больше 10 МБ в кэш не кладём
+
+    # 1. Regex или простая строка: невалидный regex ищем как обычный текст
+    try:
+        regex = re.compile(search_pattern)
+    except re.error:
+        regex = re.compile(re.escape(search_pattern))
+
+    extensions = None
+    if file_extensions:
+        extensions = tuple((e if e.startswith(".") else "." + e).lower() for e in file_extensions)
+
+    results: List[Tuple[str, List[int]]] = []
+
+    # 4. Рекурсивный обход каталогов (или один файл, если передан путь к файлу)
+    if os.path.isfile(root_path):
+        walker = [(os.path.dirname(root_path), [], [os.path.basename(root_path)])]
+    else:
+        walker = os.walk(root_path)
+
+    for dirpath, dirnames, filenames in walker:
+        dirnames.sort()
+        for name in sorted(filenames):
+            if extensions and not name.lower().endswith(extensions):
+                continue
+
+            path = os.path.join(dirpath, name)
+            key = os.path.abspath(path)
+            found: List[int] = []
+
+            try:
+                if content_cache is not None and key in content_cache:
+                    # 2. Содержимое уже в кэше - диск не читаем
+                    found = [i for i, line in enumerate(io.StringIO(content_cache[key]), 1)
+                             if regex.search(line)]
+                else:
+                    # Пропускаем бинарные файлы
+                    with open(key, "rb") as f:
+                        if b"\x00" in f.read(4096):
+                            continue
+
+                    can_cache = (content_cache is not None
+                                 and os.path.getsize(key) <= max_cache_size)
+
+                    # 6. Кодировки: UTF-8, затем cp1251, в конце UTF-8 с заменой символов
+                    for encoding, errors in (("utf-8-sig", "strict"),
+                                             ("cp1251", "strict"),
+                                             ("utf-8", "replace")):
+                        found, collected = [], []
+                        try:
+                            # 5. Построчное чтение больших файлов
+                            with open(key, "r", encoding=encoding, errors=errors) as f:
+                                for line_no, line in enumerate(f, 1):
+                                    if regex.search(line):
+                                        found.append(line_no)
+                                    if can_cache:
+                                        collected.append(line)
+                        except UnicodeDecodeError:
+                            continue  # не та кодировка - читаем заново со следующей
+                        if can_cache:
+                            content_cache[key] = "".join(collected)
+                        break
+            except OSError:
+                continue  # нет доступа / файл исчез
+
+            # 3. Результат: (путь, [номера_строк])
+            if found:
+                results.append((path, found))
+
+    return results
