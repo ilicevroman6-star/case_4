@@ -1,5 +1,10 @@
+import math
 import os
 import re
+import hashlib
+import stat
+import subprocess
+import sys
 from typing import List, Dict, Any, Tuple
 import utils
 import navigation
@@ -437,3 +442,357 @@ def recursive_content_search(
 
     return results
 
+def smart_recursive_search(
+        root_path: str,
+        query: str,
+        search_context: Dict[str, Any] = None,
+        relevance_threshold: float = 0.5
+) -> List[Tuple[str, float]]:
+    """
+    Recursive search with semantic relevance and context.
+
+    Files are ranked with TF-IDF. Words are reduced to stems, so Russian
+    and English word forms match each other (file / files, файл / файлов),
+    and the query is expanded with synonyms passed in the context.
+
+    Args:
+        root_path: Directory to walk.
+        query: Search query.
+        search_context: Dict that is read and updated between calls:
+            "history" - previous queries (their words only boost files
+                that already match the current query);
+            "extensions" - file types to search, e.g. ['.txt', 'md'];
+            "synonyms" - synonym groups, one string of words per group,
+                e.g. ['car auto машина']; there are no built-in groups;
+            "index" - cache of file words filled by the function:
+                {path: (mtime, {word: count})}; a file is read again
+                only if its mtime has changed;
+            "results" - cache of finished searches, valid while the
+                query, threshold and files stay the same.
+            Pass the same dict to every call to reuse the caches.
+        relevance_threshold: Minimum relevance from 0 to 1. Scores are
+            divided by the best score, so the best file always has 1.0.
+
+    Returns:
+        List of (path, relevance) sorted from most to least relevant.
+    """
+    ctx = {} if search_context is None else search_context
+    history = ctx.setdefault("history", [])
+    index = ctx.setdefault("index", {})
+    results_cache = ctx.setdefault("results", {})
+    extensions = tuple(
+        (e if e.startswith(".") else "." + e).lower()
+        for e in ctx.get("extensions", [])
+    )
+
+    stem = re.compile(
+        r"(\w{3,}?)"
+        r"(?:ами|ов|ам|ах|ом|[ыио]й|ая|[аяоеиыуюьй]|ing|ed|es|s|e)?\b"
+    )
+
+    query_terms = stem.findall(query.lower())
+    weights = {}
+    for group in ctx.get("synonyms", []):
+        terms = stem.findall(group.lower())
+        if set(terms) & set(query_terms):
+            weights.update({term: 0.5 for term in terms})
+    weights.update({term: 1.0 for term in query_terms})
+    if not weights:
+        return []
+
+    boosts = {}
+    for old in history[-5:]:
+        if old != query:
+            for term in stem.findall(old.lower()):
+                boosts[term] = 0.3
+    if not history or history[-1] != query:
+        history.append(query)
+
+    files = []
+    for dirpath, _, names in os.walk(root_path):
+        for name in names:
+            if extensions and not name.lower().endswith(extensions):
+                continue
+            path = os.path.join(dirpath, name)
+            try:
+                files.append((path, os.path.getmtime(path)))
+            except OSError:
+                pass
+
+    cache_key = (
+        tuple(sorted(weights.items())),
+        tuple(sorted(boosts.items())),
+        relevance_threshold,
+        tuple(sorted(files)),
+    )
+    if cache_key in results_cache:
+        return list(results_cache[cache_key])
+
+    for path, mtime in files:
+        if path in index and index[path][0] == mtime:
+            continue
+        text = ""
+        try:
+            with open(path, "rb") as f:
+                data = f.read()
+            if b"\x00" not in data[:4096]:
+                try:
+                    text = data.decode("utf-8-sig")
+                except UnicodeDecodeError:
+                    text = data.decode("cp1251", errors="ignore")
+        except OSError:
+            pass
+        words = (os.path.basename(path) + " ") * 3 + text
+        counts = {}
+        for word in stem.findall(words.lower()):
+            counts[word] = counts.get(word, 0) + 1
+        index[path] = (mtime, counts)
+
+    docs = {path: index[path][1] for path, _ in files}
+    docs = {path: c for path, c in docs.items() if sum(c.values()) > 0}
+    if not docs:
+        return []
+
+    idf = {
+        term: math.log(
+            (1 + len(docs)) / (1 + sum(term in c for c in docs.values()))
+        ) + 1
+        for term in {**boosts, **weights}
+    }
+    scores = {}
+    for path, counts in docs.items():
+        total = sum(counts.values())
+        score = sum(w * counts.get(t, 0) / total * idf[t]
+                    for t, w in weights.items())
+        if score > 0:
+            score += sum(w * counts.get(t, 0) / total * idf[t]
+                         for t, w in boosts.items())
+        scores[path] = score
+
+    best = max(scores.values())
+    if best == 0:
+        return []
+
+    ranked = [
+        (path, round(score / best, 4))
+        for path, score in scores.items()
+        if score > 0 and score / best >= relevance_threshold
+    ]
+    ranked.sort(key=lambda item: (-item[1], item[0]))
+
+    results_cache[cache_key] = list(ranked)
+    return ranked
+
+def recursive_security_scan(
+        root_path: str,
+        security_rules: Dict[str, Any],
+        scan_context: Dict[str, Any] = None
+) -> Dict[str, List[Dict]]:
+    """
+    Recursively scan a file system for Windows security threats.
+
+    Checks performed for every file and directory under root_path:
+        1. executable files in atypical locations (Temp, Downloads, ...)
+           and executables disguised with a document extension;
+        2. overly open access rights (writable by everyone);
+        3. hidden files and directories;
+        4. SHA-256 hashes of suspicious executables, compared with a list
+           of known bad hashes;
+        5. a trust map of directories (trusted / neutral / untrusted /
+           suspicious), where a directory containing a dangerous finding
+           makes all its parent directories suspicious;
+        6. Windows Defender (MpCmdRun.exe) scan of suspicious files, used
+           only on Windows when the utility is available.
+
+    Args:
+        root_path: Directory to walk.
+        security_rules: Dict of optional settings:
+            "executable_extensions" - extensions treated as executable;
+            "atypical_dirs" - directory names where executables are
+                unexpected, e.g. ['temp', 'downloads'];
+            "trusted_dirs" - trusted path prefixes, e.g. ['c:/windows'];
+            "bad_hashes" - known malicious SHA-256 hashes;
+            "check_permissions" - check access rights (default True);
+            "use_defender" - use Windows Defender if present (default
+                True).
+        scan_context: Dict that is read and updated between calls:
+            "hashes" - cache {path: (mtime, sha256)}; a file is hashed
+                again only if its mtime has changed.
+
+    Returns:
+        Dict with the lists "critical", "high", "medium" and "low", each
+        holding findings {"path", "reason", optional "sha256"}, and the
+        list "trust_map" of {"path", "trust"} items.
+    """
+    ctx = {} if scan_context is None else scan_context
+    hash_cache = ctx.setdefault("hashes", {})
+
+    exec_ext = tuple(
+        (e if e.startswith(".") else "." + e).lower()
+        for e in security_rules.get(
+            "executable_extensions",
+            [".exe", ".dll", ".bat", ".cmd", ".ps1", ".vbs", ".js",
+             ".scr", ".com", ".msi", ".jar"]
+        )
+    )
+    atypical = {
+        d.lower() for d in security_rules.get(
+            "atypical_dirs",
+            ["temp", "tmp", "downloads", "appdata", "$recycle.bin",
+             "public"]
+        )
+    }
+    trusted = [
+        t.lower().replace("\\", "/").rstrip("/")
+        for t in security_rules.get(
+            "trusted_dirs",
+            ["c:/windows", "c:/program files", "c:/program files (x86)"]
+        )
+    ]
+    bad_hashes = {h.lower() for h in security_rules.get("bad_hashes", [])}
+    check_perms = security_rules.get("check_permissions", True)
+    doc_ext = (".pdf", ".doc", ".docx", ".xls", ".xlsx", ".txt", ".jpg",
+               ".png")
+
+    defender = None
+    if security_rules.get("use_defender", True) and sys.platform == "win32":
+        candidate = os.path.join(
+            os.environ.get("ProgramFiles", r"C:\Program Files"),
+            "Windows Defender", "MpCmdRun.exe"
+        )
+        if os.path.isfile(candidate):
+            defender = candidate
+
+    root = os.path.normpath(root_path)
+    found = []
+    dir_levels = {}
+
+    for dirpath, dirnames, filenames in os.walk(root):
+        norm = dirpath.lower().replace("\\", "/").rstrip("/")
+        if any(norm == t or norm.startswith(t + "/") for t in trusted):
+            dir_levels[dirpath] = "trusted"
+        elif set(norm.split("/")) & atypical:
+            dir_levels[dirpath] = "untrusted"
+        else:
+            dir_levels[dirpath] = "neutral"
+
+        entries = [(n, False) for n in filenames]
+        entries += [(n, True) for n in dirnames]
+        for name, is_dir in entries:
+            path = os.path.join(dirpath, name)
+            try:
+                st = os.lstat(path)
+            except OSError:
+                continue
+            if stat.S_ISLNK(st.st_mode):
+                continue
+
+            lower = name.lower()
+            is_exec = not is_dir and lower.endswith(exec_ext)
+            start = len(found)
+
+            if is_exec and dir_levels[dirpath] == "untrusted":
+                found.append({
+                    "level": "high", "path": path,
+                    "reason": "Executable file in an atypical location"
+                })
+            if is_exec:
+                inner_ext = os.path.splitext(os.path.splitext(lower)[0])[1]
+                if inner_ext in doc_ext:
+                    found.append({
+                        "level": "high", "path": path,
+                        "reason": "Executable disguised as a document"
+                    })
+
+            attrs = getattr(st, "st_file_attributes", 0)
+            if attrs & stat.FILE_ATTRIBUTE_HIDDEN or name.startswith("."):
+                kind = "directory" if is_dir else "file"
+                found.append({
+                    "level": "high" if is_exec else "low", "path": path,
+                    "reason": "Hidden " + ("executable " if is_exec else "")
+                    + kind
+                })
+
+            if check_perms:
+                too_open = False
+                if sys.platform == "win32":
+                    if is_dir or is_exec:
+                        try:
+                            acl = subprocess.run(
+                                ["icacls", path], capture_output=True,
+                                text=True, errors="ignore", timeout=10
+                            ).stdout
+                        except (OSError, subprocess.SubprocessError):
+                            acl = ""
+                        for line in acl.lower().splitlines():
+                            who = ("everyone:", "users:")
+                            if any(w in line for w in who) and re.search(
+                                    r"\((?:f|m|w|wd|ad)\)", line):
+                                too_open = True
+                else:
+                    sticky = is_dir and st.st_mode & stat.S_ISVTX
+                    too_open = bool(st.st_mode & stat.S_IWOTH) and not sticky
+                if too_open:
+                    found.append({
+                        "level": "high" if is_exec else "medium",
+                        "path": path,
+                        "reason": "Writable by everyone"
+                    })
+
+            if is_exec and len(found) > start:
+                cached = hash_cache.get(path)
+                if cached and cached[0] == st.st_mtime:
+                    digest = cached[1]
+                else:
+                    sha = hashlib.sha256()
+                    try:
+                        with open(path, "rb") as f:
+                            for chunk in iter(lambda: f.read(1 << 20), b""):
+                                sha.update(chunk)
+                        digest = sha.hexdigest()
+                    except OSError:
+                        digest = None
+                    hash_cache[path] = (st.st_mtime, digest)
+
+                if digest in bad_hashes:
+                    found.append({
+                        "level": "critical", "path": path,
+                        "reason": "Hash matches a known malicious file"
+                    })
+                if defender:
+                    try:
+                        scan = subprocess.run(
+                            [defender, "-Scan", "-ScanType", "3", "-File",
+                             path, "-DisableRemediation"],
+                            capture_output=True, timeout=120
+                        )
+                        if scan.returncode == 2:
+                            found.append({
+                                "level": "critical", "path": path,
+                                "reason": "Windows Defender found a threat"
+                            })
+                    except (OSError, subprocess.SubprocessError):
+                        pass
+                for item in found[start:]:
+                    item["sha256"] = digest
+
+    flagged = set()
+    for item in found:
+        if item["level"] in ("critical", "high"):
+            flagged.add(os.path.dirname(item["path"]))
+    for folder in flagged:
+        dir_levels[folder] = "untrusted"
+        parent = os.path.dirname(folder)
+        while parent in dir_levels and parent != folder:
+            if dir_levels[parent] == "neutral":
+                dir_levels[parent] = "suspicious"
+            folder, parent = parent, os.path.dirname(parent)
+
+    report = {"critical": [], "high": [], "medium": [], "low": []}
+    for item in found:
+        report[item.pop("level")].append(item)
+    report["trust_map"] = [
+        {"path": path, "trust": trust}
+        for path, trust in sorted(dir_levels.items())
+    ]
+    return report
