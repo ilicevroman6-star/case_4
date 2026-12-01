@@ -1,6 +1,8 @@
 import os
+import hashlib
 from typing import Dict, Any, List, Tuple, Optional, Set
 from collections import defaultdict
+from datetime import datetime
 
 import utils
 import navigation
@@ -36,7 +38,6 @@ def _get_all_files(
     except OSError:
         errors.append((path, "Не удалось нормализовать путь"))
 
-    norm = path
     if norm in visited:
         return files, errors
     visited.add(norm)
@@ -147,16 +148,21 @@ Analyzes file types by extension and calculates the count and total size for eac
         return False, {}
 
     files, _errors = _get_all_files(path)
-    stats: Dict[str, Dict[str, Any]] = defaultdict(lambda: {"count": 0, "total_size": 0})
+    stats = {}
 
     for full, info in files:
-        ext = os.path.splitext(full)[1].lower() or "<no_ext>"
+        ext = os.path.splitext(full)[1].lower()
+        if ext == "":
+            ext = "<no_ext>"
+        if ext not in stats:
+            stats[ext] = {'count': 0, 'total_size': 0}
+
         stats[ext]["count"] += 1
         size = info.get("size")
         if isinstance(size, int) and size > 0:
             stats[ext]["total_size"] += size
 
-    return True, dict(stats)
+    return True, stats
 
 
 def get_windows_file_attributes_stats(path: str) -> Dict[str, int]:
@@ -200,7 +206,6 @@ def show_windows_directory_stats(path: str) -> bool:
         print("[!] Каталог не существует или недоступен.")
         return False
 
-    # Количество файлов.
     ok_files, total_files = count_files(path)
     if not ok_files:
         print("[!] Не удалось прочитать каталог.")
@@ -212,28 +217,39 @@ def show_windows_directory_stats(path: str) -> bool:
     dirs_count = 0
     ok_dir, items = navigation.list_directory(path)
     if ok_dir:
-        dirs_count = sum(1 for i in items if i.get("type") == "folder")
+        for i in items:
+            if i.get("type") == "folder":
+                dirs_count += 1
 
     print(f"Файлов:        {total_files}")
     print(f"Подкаталогов:  {dirs_count} (верхний уровень)")
     print(f"Общий размер:  {utils.format_size(total_bytes) if ok_bytes else 'н/д'}")
 
-    # Типы файлов.
     ok_types, types = analyze_windows_file_types(path)
     if ok_types and types:
         print("\n--- Топ расширений по размеру ---")
-        top = sorted(types.items(), key=lambda kv: kv[1]["total_size"], reverse=True)[:10]
-        for ext, s in top:
-            print(f"  {ext:<10} {s['count']:>6} шт.  {utils.format_size(s['total_size']):>10}")
 
-    # Атрибуты.
+        items_list = list(types.items())
+
+        for i in range(len(items_list)):
+            for j in range(0, len(items_list) - i - 1):
+                size1 = items_list[j][1]["total_size"]
+                size2 = items_list[j + 1][1]["total_size"]
+                if size1 < size2:
+                    items_list[j], items_list[j + 1] = items_list[j + 1], items_list[j]
+
+        top = items_list[:10]
+
+        for ext, s in top:
+            formatted_size = utils.format_size(s['total_size'])
+            print(f"  {ext:<10} {s['count']:>6} шт.  {formatted_size:>10}")
+
     attrs = get_windows_file_attributes_stats(path)
     print("\n--- Атрибуты ---")
     print(f"  Скрытых:       {attrs['hidden']}")
     print(f"  Системных:     {attrs['system']}")
     print(f"  Только чтения: {attrs['readonly']}")
 
-    # Крупнейшие файлы.
     files, errors = _get_all_files(path)
 
     valid_files = []
@@ -242,7 +258,12 @@ def show_windows_directory_stats(path: str) -> bool:
         if isinstance(size, int) and size > 0:
             valid_files.append((f, i))
 
-    valid_files.sort(key=lambda x: x[1]["size"], reverse=True)
+    for i in range(len(valid_files)):
+        for j in range(0, len(valid_files) - i - 1):
+            size1 = valid_files[j][1]["size"]
+            size2 = valid_files[j + 1][1]["size"]
+            if size1 < size2:
+                valid_files[j], valid_files[j + 1] = valid_files[j + 1], valid_files[j]
 
     big = valid_files[:10]
     if big:
@@ -250,52 +271,183 @@ def show_windows_directory_stats(path: str) -> bool:
         for full, info in big:
             print(f"  {utils.format_size(info['size']):>10}  {full}")
 
-    # Ошибки доступа.
     if errors:
         print(f"\n[!] Пропущено из-за ошибок доступа: {len(errors)}")
 
     return True
 
-# Тест (запускать только этот файл)
-"""
-if __name__ == "__main__":
-    # Он создает временную папку, кладет туда файлы и проверяет все 5 функций.
 
-    import tempfile
-    import shutil
+def find_duplicate_files_recursive(
+        path: str,
+        checksum_func = None,
+        visited = None,
+) -> Dict[str, List[str]]:
+    """
+    Recursively finds duplicate files by content using hash sums.
+    :param path: The absolute path to the starting directory to analyze.
+    :param checksum_func: Optional custom function for hashing (SHA-256 by default).
+    :param visited: A set of already visited paths to prevent infinite loops.
+    :return: A dictionary mapping file hashes to lists of duplicate file paths.
+    """
 
-    print("Создаем временную папку для теста...")
-    tmp = tempfile.mkdtemp(prefix="fa_test_")
+    if visited is None:
+        visited = set()
 
-    try:
-        os.makedirs(os.path.join(tmp, "sub", "deep"))
+    duplicates: Dict[str, List[str]] = defaultdict(list)
 
-        with open(os.path.join(tmp, "a.txt"), "w") as f:
-            f.write("x" * 100)
-        with open(os.path.join(tmp, "b.pdf"), "wb") as f:
-            f.write(b"\0" * 5000)
-        with open(os.path.join(tmp, "sub", "c.txt"), "w") as f:
-            f.write("y" * 200)
-        with open(os.path.join(tmp, "sub", "deep", "d.exe"), "wb") as f:
-            f.write(b"\0" * 70000)
 
-        print("\n--- 1. count_files ---")
-        print(count_files(tmp))  # (True, 4)
+    def default_checksum(filepath):
+        hasher = hashlib.md5()
+        try:
+            with open(filepath, "rb") as f:
+                while True:
+                    chunk = f.read(65536)
+                    if not chunk:
+                        break
+                    hasher.update(chunk)
+            return hasher.hexdigest()
+        except OSError:
+            return ""
 
-        print("\n--- 2. count_bytes ---")
-        print(count_bytes(tmp))  #  (True, 75300)
+    if checksum_func is None:
+        checksum_func = default_checksum
 
-        print("\n--- 3. analyze_windows_file_types ---")
-        ok, types = analyze_windows_file_types(tmp)
-        print(ok, types)
+    files, _errors = _get_all_files(path)
 
-        print("\n--- 4. get_windows_file_attributes_stats ---")
-        print(get_windows_file_attributes_stats(tmp))
+    for full, info in files:
+        norm_path = os.path.normcase(full)
 
-        print("\n--- 5. show_windows_directory_stats ---")
-        show_windows_directory_stats(tmp)
+        if norm_path in visited:
+            continue
+        visited.add(norm_path)
 
-    finally:
-        shutil.rmtree(tmp, ignore_errors=True)
-        print("\nВременная папка удалена. Тест завершен.")
-"""
+        file_hash = checksum_func(full)
+
+        if file_hash == "":
+            continue
+
+        duplicates[file_hash].append(full)
+
+    result = {}
+    for h, paths in duplicates.items():
+        if len(paths) > 1:
+            result[h] = paths
+
+    return result
+
+
+def analyze_file_dependencies_recursive(
+        root_path: str,
+        target_extensions: list = None,
+        dependency_tree: dict = None
+) -> dict:
+    """
+    Recursively analyzes dependencies between files (e.g., -> .cpp).
+    Searches for "#include" directives inside the file content.
+    :param root_path: the absolute path to the starting directory.
+    :param target_extensions: a list of file extensions to analyze.
+                            Defaults to ['.cpp', '.h', '.hpp']. if None
+    :param dependency_tree:A dictionary to accumulate dependency graph during recursion.
+    :return: a dictionary representing the dependency graph, where keys are file paths
+    and values are lists of included file names.
+    """
+    if dependency_tree is None:
+        dependency_tree = {}
+
+    if target_extensions is None:
+        target_extensions = ['.cpp', '.h', '.c', '.hpp']
+
+    files, _errors = _get_all_files(root_path)
+
+    for full_path, info in files:
+        ext = os.path.splitext(full_path)[1].lower()
+        if ext not in target_extensions:
+            continue
+
+        if full_path not in dependency_tree:
+            dependency_tree[full_path] = []
+
+        try:
+            with open(full_path, 'r', encoding='utf-8', errors='ignore') as f:
+                for line in f:
+                    # Ищем строки, где есть #include
+                    if '#include' in line:
+                        start = line.find('"')
+                        end = line.find('"', start + 1)
+
+                        if start != -1 and end != -1:
+                            included_file = line[start + 1:end]
+                            dependency_tree[full_path].append(included_file)
+        except OSError:
+            continue
+
+    return dependency_tree
+
+
+from datetime import datetime
+
+
+def predict_storage_growth_recursive(
+        path: str,
+        days_back: int = 30,
+        growth_data: dict = None
+) -> dict:
+    """
+    Recursively analyzes and predict data growth based on file modification dates.
+    :param path: The absolute path to the starting directory.
+    :param days_back: Number of days back to predict growth for.
+    :param growth_data: A dictionary to accumulate growth graph during recursion.
+    :return: a dictionary mapping directory path to their estimated growth rate in MB per day.
+    """
+    if growth_data is None:
+        growth_data = {}
+
+    files, _errors = _get_all_files(path)
+    if not files:
+        growth_data[path] = 0.0
+        return growth_data
+
+    daily_sizes = {}
+    for full_path, info in files:
+        date_str = info.get("modified")  # формат 'YYYY-MM-DD'
+        size = info.get("size")
+
+        if date_str and isinstance(size, int) and size > 0:
+            if date_str not in daily_sizes:
+                daily_sizes[date_str] = []
+            daily_sizes[date_str].append(size)
+
+    if not daily_sizes:
+        growth_data[path] = 0.0
+        return growth_data
+
+    points = []
+    for date_str, sizes in daily_sizes.items():
+        try:
+            dt = datetime.strptime(date_str, "%Y-%m-%d")
+            day_number = dt.toordinal()
+            total_mb = sum(sizes) / (1024 * 1024)
+            points.append((day_number, total_mb))
+        except ValueError:
+            continue
+
+    if len(points) < 2:
+        growth_data[path] = 0.0
+        return growth_data
+
+    n = len(points)
+    sum_x = sum(p[0] for p in points)
+    sum_y = sum(p[1] for p in points)
+    sum_xy = sum(p[0] * p[1] for p in points)
+    sum_x2 = sum(p[0] * p[0] for p in points)
+
+    numerator = n * sum_xy - sum_x * sum_y
+    denominator = n * sum_x2 - sum_x * sum_x
+
+    if denominator == 0:
+        growth_data[path] = 0.0
+    else:
+        slope = numerator / denominator
+        growth_data[path] = round(slope, 4)
+
+    return growth_data
