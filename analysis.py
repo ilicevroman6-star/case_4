@@ -179,7 +179,6 @@ def get_windows_file_attributes_stats(path: str) -> Dict[str, int]:
 
     files, _errors = _get_all_files(path)
     for full, info in files:
-        # hidden: сначала берём из list_directory, если нет — через utils
         if info.get("hidden") or utils.is_hidden_windows_file(full):
             stats["hidden"] += 1
         if _is_system_file(full):
