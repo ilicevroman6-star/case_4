@@ -304,8 +304,6 @@ def find_duplicate_files_recursive(
         except OSError:
             return ""
 
-    if checksum_func is None:
-        checksum_func = default_checksum
 
     files, _errors = _get_all_files(path)
 
@@ -316,7 +314,7 @@ def find_duplicate_files_recursive(
             continue
         visited.add(norm_path)
 
-        file_hash = checksum_func(full)
+        file_hash = default_checksum(full)
 
         if file_hash == "":
             continue
