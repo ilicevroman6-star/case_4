@@ -7,7 +7,6 @@ from datetime import datetime
 import utils
 import navigation
 
-# Вспомогательные функции.
 
 def _get_all_files(
         path: str,
@@ -81,7 +80,7 @@ def _is_system_file(full_path: str) -> bool:
              (or if the OS is not Windows).
     """
     try:
-        attrs = os.stat(full_path).st_file_attributes  # Windows-only
+        attrs = os.stat(full_path).st_file_attributes  
         return bool(attrs & 0x4)
     except (AttributeError, OSError):
         return False
@@ -99,7 +98,6 @@ Checks if a file is write-protected (read-only).
     except OSError:
         return False
 
-# Публичные функции.
 
 def count_files(path: str) -> Tuple[bool, int]:
     """
