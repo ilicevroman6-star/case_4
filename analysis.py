@@ -276,13 +276,11 @@ def show_windows_directory_stats(path: str) -> bool:
 
 def find_duplicate_files_recursive(
         path: str,
-        checksum_func = None,
         visited = None,
 ) -> Dict[str, List[str]]:
     """
     Recursively finds duplicate files by content using hash sums.
     :param path: The absolute path to the starting directory to analyze.
-    :param checksum_func: Optional custom function for hashing (SHA-256 by default).
     :param visited: A set of already visited paths to prevent infinite loops.
     :return: A dictionary mapping file hashes to lists of duplicate file paths.
     """
