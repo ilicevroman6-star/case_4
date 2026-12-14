@@ -35,7 +35,7 @@ def list_available_drives() -> List[str]:
 
 def list_directory(path: str) -> Tuple[bool, List[Dict[str, Any]]]:
     """
-    Safely reads the content of a Windows directory using Architect utilities.
+    Safely reads the content of a Windows directory and handles access errors.
     Gathers detailed metadata for each file and folder including size, visibility, and modification dates.
     """
     items = safe_windows_listdir(path)
@@ -90,7 +90,7 @@ def format_directory_output(items: List[Dict[str, Any]]) -> None:
 
 def move_up(current_path: str) -> str:
     """
-    Navigates to the parent directory using the Architect path utility.
+    Returns the parent directory path if it is valid.
     Validates the result to ensure it is a proper Windows path.
     """
     parent = get_parent_path(current_path)
@@ -145,10 +145,8 @@ def build_windows_tree_recursive(
         visited: Optional[Set[str]] = None
 ) -> Dict[str, Any]:
     """
-    Recursively builds a Windows directory tree integrated with Architect utilities.
-
-    Prevents stack overflow using max_depth and tracks real paths in visited set
-    to avoid infinite loops caused by Junction Points and Symlinks.
+    Recursively builds a Windows directory tree as a nested dictionary.
+    Limits traversal depth with max_depth and skips already visited links.
     """
     if visited is None:
         visited = set()
